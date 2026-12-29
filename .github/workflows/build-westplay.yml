@@ -440,6 +440,20 @@ jobs:
         run: |
           $override = @'
           {
+            "app": {
+              "windows": [
+                {
+                  "label": "main",
+                  "title": "WestPlay CN Vision",
+                  "width": 900,
+                  "height": 600,
+                  "resizable": false,
+                  "maximizable": false,
+                  "visible": false,
+                  "additionalBrowserArgs": "--disable-gpu"
+                }
+              ]
+            },
             "bundle": {
               "createUpdaterArtifacts": false,
               "resources": {
