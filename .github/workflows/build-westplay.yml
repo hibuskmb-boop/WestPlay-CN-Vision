@@ -438,7 +438,31 @@ jobs:
       - name: 打包 NSIS 安裝檔（關閉自動更新簽名）
         shell: pwsh
         run: |
-          Set-Content -Path ci-tauri-override.json -Value '{"bundle":{"createUpdaterArtifacts":false}}' -Encoding utf8
+          $override = @'
+          {
+            "bundle": {
+              "createUpdaterArtifacts": false,
+              "resources": {
+                "../ui/dist/": "ui/",
+                "../assets/westplay.scs": "westplay.scs",
+                "dist-plugin/westplay.dll": "westplay.dll",
+                "dist-plugin/westplay-maps.exe": "westplay-maps.exe",
+                "dist-plugin/westplay-probe.exe": "westplay-probe.exe",
+                "../LICENSE": "LICENSE.txt",
+                "../THIRD_PARTY_NOTICES.md": "THIRD_PARTY_NOTICES.md",
+                "../THIRD_PARTY_LICENSES.md": "THIRD_PARTY_LICENSES.md",
+                "../crates/host/src/radio_hls.LICENSE": "licenses/hls.js.LICENSE"
+              },
+              "windows": {
+                "nsis": {
+                  "installMode": "currentUser",
+                  "installerHooks": "installer/hooks.nsh"
+                }
+              }
+            }
+          }
+          '@
+          Set-Content -Path ci-tauri-override.json -Value $override -Encoding utf8
           node node_modules\@tauri-apps\cli\tauri.js build --bundles nsis --config ci-tauri-override.json
 
       - name: 收集安裝檔
