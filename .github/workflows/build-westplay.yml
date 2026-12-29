@@ -5,6 +5,11 @@ name: Build WestPlay (IG/Threads)
 
 on:
   workflow_dispatch:
+    inputs:
+      apply_patch:
+        description: '套用 IG/Threads patch（取消勾選 = build 原版嚟分辨 crash 原因）'
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -24,6 +29,7 @@ jobs:
           ref: 8bd57e1dd9380c7a5348d7ca2e2e14865170381c
 
       - name: 套用改版 patch
+        if: inputs.apply_patch
         shell: pwsh
         run: |
           $b64 = @'
@@ -485,6 +491,172 @@ jobs:
           New-Item -ItemType Directory -Force installer | Out-Null
           Copy-Item "$env:CARGO_TARGET_DIR\release\bundle\nsis\*.exe" installer\ -Force
           Get-ChildItem installer
+
+      # Jason 要求：自己試咗用到先俾佢。喺 runner 上靜默安裝、開 app、
+      # 等 ~25 秒驗證 process 仲喺度 + 有主視窗 + 唔係 crash page，
+      # 截圖同 log 上載做 artifact；fail 嘅話成個 job fail，
+      # 安裝檔唔會上載（下面 upload 步驟預設只喺成功時行）。
+      - name: Smoke test（靜默安裝＋開 app 驗證唔 crash）
+        id: smoke
+        shell: pwsh
+        timeout-minutes: 6
+        run: |
+          $ErrorActionPreference = 'Continue'
+          New-Item -ItemType Directory -Force smoke | Out-Null
+          function Log($m) {
+            $line = "[$(Get-Date -Format o)] $m"
+            Write-Host $line
+            Add-Content smoke\smoke.log $line
+          }
+          $fail = @()
+
+          # --- WebView2 runtime：windows-latest 通常預裝，冇就裝 evergreen ---
+          $wvKeys = @(
+            'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}',
+            'HKCU:\Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+          )
+          $wv = $null
+          foreach ($k in $wvKeys) {
+            $v = (Get-ItemProperty $k -ErrorAction SilentlyContinue).pv
+            if ($v -and $v -ne '0.0.0.0') { $wv = $v; break }
+          }
+          Log "WebView2 runtime version: $wv"
+          if (-not $wv) {
+            Log 'WebView2 唔存在，下載 evergreen bootstrapper 安裝'
+            Invoke-WebRequest 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile smoke\MicrosoftEdgeWebview2Setup.exe
+            $wvInst = Start-Process smoke\MicrosoftEdgeWebview2Setup.exe -ArgumentList '/silent','/install' -Wait -PassThru
+            Log "WebView2 installer exit code: $($wvInst.ExitCode)"
+          }
+
+          # --- 靜默安裝 NSIS（installMode currentUser -> %LOCALAPPDATA%\WestPlay）---
+          $setup = Get-ChildItem installer\*.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $setup) { Log '搵唔到安裝檔'; 'FAIL: no installer' | Set-Content smoke\result.txt; exit 1 }
+          Log "Silent install: $($setup.FullName) /S"
+          $inst = Start-Process $setup.FullName -ArgumentList '/S' -Wait -PassThru
+          Log "Installer exit code: $($inst.ExitCode)"
+          if ($inst.ExitCode -ne 0) { $fail += "installer exit code $($inst.ExitCode)" }
+
+          # --- 搵安裝咗嘅 exe（productName WestPlay，bin 名 westplay）---
+          $exe = @("$env:LOCALAPPDATA\WestPlay\westplay.exe", "$env:LOCALAPPDATA\WestPlay\WestPlay.exe") |
+            Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $exe) {
+            $un = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
+              Where-Object { $_.DisplayName -match 'WestPlay' } | Select-Object -First 1
+            Log "Uninstall registry: DisplayName=$($un.DisplayName) InstallLocation=$($un.InstallLocation)"
+            if ($un.InstallLocation -and (Test-Path $un.InstallLocation)) {
+              $exe = (Get-ChildItem $un.InstallLocation -Recurse -Filter 'westplay.exe' -ErrorAction SilentlyContinue |
+                Select-Object -First 1).FullName
+            }
+          }
+          if (-not $exe -and (Test-Path "$env:LOCALAPPDATA\WestPlay")) {
+            $exe = (Get-ChildItem "$env:LOCALAPPDATA\WestPlay" -Recurse -Filter '*.exe' -ErrorAction SilentlyContinue |
+              Where-Object { $_.Name -notmatch 'uninstall|maps|probe' } | Select-Object -First 1).FullName
+          }
+          if (Test-Path "$env:LOCALAPPDATA\WestPlay") {
+            Get-ChildItem "$env:LOCALAPPDATA\WestPlay" -Recurse -File -ErrorAction SilentlyContinue |
+              Select-Object FullName, Length | Format-Table -AutoSize |
+              Out-File smoke\install-dir.txt -Encoding utf8
+          }
+          Log "Installed exe: $exe"
+          if (-not $exe) { 'FAIL: installed exe not found' | Set-Content smoke\result.txt; exit 1 }
+
+          # --- 開 app，等 ~25 秒，驗證 process + 主視窗 ---
+          $start = Get-Date
+          $proc = Start-Process $exe -PassThru `
+            -RedirectStandardOutput smoke\stdout.txt -RedirectStandardError smoke\stderr.txt
+          Log "Launched pid $($proc.Id)"
+          $windowSeen = $false
+          $title = ''
+          $deadline = (Get-Date).AddSeconds(25)
+          while ((Get-Date) -lt $deadline) {
+            Start-Sleep -Seconds 2
+            if ($proc.HasExited) { Log "Process exited, code $($proc.ExitCode)"; break }
+            $proc.Refresh()
+            Log "alive pid=$($proc.Id) handle=$($proc.MainWindowHandle) title='$($proc.MainWindowTitle)'"
+            if ($proc.MainWindowHandle -ne 0) { $windowSeen = $true; $title = $proc.MainWindowTitle }
+          }
+          $alive = -not $proc.HasExited
+          if (-not $alive) { $fail += 'process exited within 25s' }
+          if (-not $windowSeen) { $fail += 'no main window within 25s' }
+
+          # --- 相關 process 清單（WebView2 子程序）---
+          Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match 'westplay|msedgewebview2' } |
+            Select-Object ProcessId, ParentProcessId, Name, CommandLine |
+            Format-List | Out-File smoke\processes.txt -Encoding utf8
+          $wvProcs = @(Get-Process msedgewebview2 -ErrorAction SilentlyContinue).Count
+          Log "msedgewebview2 processes: $wvProcs"
+          if ($alive -and $wvProcs -eq 0) { $fail += 'no msedgewebview2 child process' }
+
+          # --- Crash page 偵測：process/window 喺度唔代表冇 crash
+          #     （STATUS_BREAKPOINT 嗰頁都係有視窗），用 UI Automation 讀視窗文字 ---
+          if ($alive -and $windowSeen) {
+            try {
+              Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+              $proc.Refresh()
+              $root = [System.Windows.Automation.AutomationElement]::FromHandle($proc.MainWindowHandle)
+              $all = $root.FindAll(
+                [System.Windows.Automation.TreeScope]::Descendants,
+                [System.Windows.Automation.Condition]::TrueCondition)
+              $names = @($all | ForEach-Object { $_.Current.Name } | Where-Object { $_ })
+              $names | Set-Content smoke\uia-text.txt -Encoding utf8
+              Log "UIA elements: $($all.Count), named: $($names.Count)"
+              if (($names -join "`n") -match 'STATUS_BREAKPOINT|此頁面有問題|This page has a problem') {
+                $fail += 'crash page text found in window (UIA)'
+              }
+            } catch { Log "UIA check failed: $_" }
+          }
+
+          # --- 截圖（俾人眼驗證 companion 畫面）---
+          try {
+            Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+            $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+            $g = [System.Drawing.Graphics]::FromImage($bmp)
+            $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+            $bmp.Save((Join-Path $PWD 'smoke\screenshot.png'), [System.Drawing.Imaging.ImageFormat]::Png)
+            $g.Dispose(); $bmp.Dispose()
+            Log "Screenshot saved $($b.Width)x$($b.Height)"
+          } catch { Log "Screenshot failed: $_" }
+
+          # --- Event log + app log ---
+          try {
+            Get-WinEvent -FilterHashtable @{ LogName = 'Application'; StartTime = $start.AddMinutes(-2); Level = 1,2,3 } -ErrorAction SilentlyContinue |
+              Where-Object { $_.ProviderName -match 'Application Error|Windows Error Reporting|\.NET Runtime|WebView2' -or $_.Message -match 'westplay|msedgewebview2' } |
+              Format-List TimeCreated, ProviderName, Id, LevelDisplayName, Message |
+              Out-File smoke\eventlog.txt -Encoding utf8
+          } catch { Log "Event log collection failed: $_" }
+          foreach ($dir in @("$env:LOCALAPPDATA\app.westplay", "$env:APPDATA\app.westplay")) {
+            if (Test-Path $dir) {
+              Get-ChildItem $dir -Recurse -File -ErrorAction SilentlyContinue |
+                Select-Object FullName, Length | Format-Table -AutoSize |
+                Out-File smoke\appdata-files.txt -Append -Encoding utf8
+              New-Item -ItemType Directory -Force smoke\app-logs | Out-Null
+              Get-ChildItem $dir -Recurse -File -Include *.log, *.txt -ErrorAction SilentlyContinue |
+                Where-Object { $_.Length -lt 2MB } |
+                Copy-Item -Destination smoke\app-logs -Force -ErrorAction SilentlyContinue
+            }
+          }
+
+          # --- 結果 + 清理 ---
+          if ($fail.Count -gt 0) {
+            $result = "FAIL: $($fail -join '; ')"
+          } else {
+            $result = "PASS: alive=$alive window=$windowSeen title='$title' webview2procs=$wvProcs"
+          }
+          Log $result
+          $result | Set-Content smoke\result.txt -Encoding utf8
+          if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
+          Get-Process westplay -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          if ($fail.Count -gt 0) { exit 1 }
+
+      - name: 上載 smoke test 截圖同 log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: WestPlay-smoke-test
+          path: smoke/
+          if-no-files-found: warn
 
       - name: 上載安裝檔俾你下載
         uses: actions/upload-artifact@v4
