@@ -348,10 +348,10 @@ jobs:
           git apply westplay.patch
           git status --short
 
-      - name: 安裝 Node.js 22
+      - name: 安裝 Node.js 24
         uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
 
       - name: 安裝 Rust (stable, MSVC)
         uses: dtolnay/rust-toolchain@stable
@@ -360,7 +360,9 @@ jobs:
 
       - name: 安裝 npm 套件
         shell: pwsh
-        run: npm install
+        run: |
+          npm install --ignore-scripts
+          npm --prefix ui install
 
       - name: Build 同測試介面 (UI)
         shell: pwsh
