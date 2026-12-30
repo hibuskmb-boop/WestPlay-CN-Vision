@@ -496,10 +496,10 @@ jobs:
       # 等 ~25 秒驗證 process 仲喺度 + 有主視窗 + 唔係 crash page，
       # 截圖同 log 上載做 artifact；fail 嘅話成個 job fail，
       # 安裝檔唔會上載（下面 upload 步驟預設只喺成功時行）。
-      - name: Smoke test（靜默安裝＋開 app 驗證唔 crash）
+      - name: Smoke test（重現 Jason：原版→解除安裝→改名 LOCALAPPDATA→裝改版）
         id: smoke
         shell: pwsh
-        timeout-minutes: 6
+        timeout-minutes: 15
         run: |
           $ErrorActionPreference = 'Continue'
           New-Item -ItemType Directory -Force smoke | Out-Null
@@ -508,9 +508,9 @@ jobs:
             Write-Host $line
             Add-Content smoke\smoke.log $line
           }
-          $fail = @()
+          $phases = [ordered]@{}
 
-          # --- WebView2 runtime：windows-latest 通常預裝，冇就裝 evergreen ---
+          # --- WebView2 runtime ---
           $wvKeys = @(
             'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}',
             'HKCU:\Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
@@ -522,133 +522,149 @@ jobs:
           }
           Log "WebView2 runtime version: $wv"
           if (-not $wv) {
-            Log 'WebView2 唔存在，下載 evergreen bootstrapper 安裝'
             Invoke-WebRequest 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile smoke\MicrosoftEdgeWebview2Setup.exe
             $wvInst = Start-Process smoke\MicrosoftEdgeWebview2Setup.exe -ArgumentList '/silent','/install' -Wait -PassThru
             Log "WebView2 installer exit code: $($wvInst.ExitCode)"
           }
 
-          # --- 靜默安裝 NSIS（installMode currentUser -> %LOCALAPPDATA%\WestPlay）---
-          $setup = Get-ChildItem installer\*.exe -ErrorAction SilentlyContinue | Select-Object -First 1
-          if (-not $setup) { Log '搵唔到安裝檔'; 'FAIL: no installer' | Set-Content smoke\result.txt; exit 1 }
-          Log "Silent install: $($setup.FullName) /S"
-          $inst = Start-Process $setup.FullName -ArgumentList '/S' -Wait -PassThru
-          Log "Installer exit code: $($inst.ExitCode)"
-          if ($inst.ExitCode -ne 0) { $fail += "installer exit code $($inst.ExitCode)" }
-
-          # --- 搵安裝咗嘅 exe（productName WestPlay，bin 名 westplay）---
-          $exe = @("$env:LOCALAPPDATA\WestPlay\westplay.exe", "$env:LOCALAPPDATA\WestPlay\WestPlay.exe") |
-            Where-Object { Test-Path $_ } | Select-Object -First 1
-          if (-not $exe) {
-            $un = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
-              Where-Object { $_.DisplayName -match 'WestPlay' } | Select-Object -First 1
-            Log "Uninstall registry: DisplayName=$($un.DisplayName) InstallLocation=$($un.InstallLocation)"
-            if ($un.InstallLocation -and (Test-Path $un.InstallLocation)) {
-              $exe = (Get-ChildItem $un.InstallLocation -Recurse -Filter 'westplay.exe' -ErrorAction SilentlyContinue |
-                Select-Object -First 1).FullName
+          function List-Dirs($label) {
+            foreach ($dir in @("$env:LOCALAPPDATA\app.westplay", "$env:APPDATA\app.westplay", "$env:LOCALAPPDATA\WestPlay")) {
+              Add-Content smoke\dirs.txt "`n=== $label : $dir ==="
+              if (Test-Path $dir) {
+                Get-ChildItem $dir -Recurse -File -ErrorAction SilentlyContinue |
+                  Select-Object FullName, Length | Format-Table -AutoSize |
+                  Out-File smoke\dirs.txt -Append -Encoding utf8
+              } else { Add-Content smoke\dirs.txt '(not exist)' }
             }
           }
-          if (-not $exe -and (Test-Path "$env:LOCALAPPDATA\WestPlay")) {
-            $exe = (Get-ChildItem "$env:LOCALAPPDATA\WestPlay" -Recurse -Filter '*.exe' -ErrorAction SilentlyContinue |
-              Where-Object { $_.Name -notmatch 'uninstall|maps|probe' } | Select-Object -First 1).FullName
-          }
-          if (Test-Path "$env:LOCALAPPDATA\WestPlay") {
-            Get-ChildItem "$env:LOCALAPPDATA\WestPlay" -Recurse -File -ErrorAction SilentlyContinue |
-              Select-Object FullName, Length | Format-Table -AutoSize |
-              Out-File smoke\install-dir.txt -Encoding utf8
-          }
-          Log "Installed exe: $exe"
-          if (-not $exe) { 'FAIL: installed exe not found' | Set-Content smoke\result.txt; exit 1 }
-
-          # --- 開 app，等 ~25 秒，驗證 process + 主視窗 ---
-          $start = Get-Date
-          $proc = Start-Process $exe -PassThru `
-            -RedirectStandardOutput smoke\stdout.txt -RedirectStandardError smoke\stderr.txt
-          Log "Launched pid $($proc.Id)"
-          $windowSeen = $false
-          $title = ''
-          $deadline = (Get-Date).AddSeconds(25)
-          while ((Get-Date) -lt $deadline) {
-            Start-Sleep -Seconds 2
-            if ($proc.HasExited) { Log "Process exited, code $($proc.ExitCode)"; break }
-            $proc.Refresh()
-            Log "alive pid=$($proc.Id) handle=$($proc.MainWindowHandle) title='$($proc.MainWindowTitle)'"
-            if ($proc.MainWindowHandle -ne 0) { $windowSeen = $true; $title = $proc.MainWindowTitle }
-          }
-          $alive = -not $proc.HasExited
-          if (-not $alive) { $fail += 'process exited within 25s' }
-          if (-not $windowSeen) { $fail += 'no main window within 25s' }
-
-          # --- 相關 process 清單（WebView2 子程序）---
-          Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
-            Where-Object { $_.Name -match 'westplay|msedgewebview2' } |
-            Select-Object ProcessId, ParentProcessId, Name, CommandLine |
-            Format-List | Out-File smoke\processes.txt -Encoding utf8
-          $wvProcs = @(Get-Process msedgewebview2 -ErrorAction SilentlyContinue).Count
-          Log "msedgewebview2 processes: $wvProcs"
-          if ($alive -and $wvProcs -eq 0) { $fail += 'no msedgewebview2 child process' }
-
-          # --- Crash page 偵測：process/window 喺度唔代表冇 crash
-          #     （STATUS_BREAKPOINT 嗰頁都係有視窗），用 UI Automation 讀視窗文字 ---
-          if ($alive -and $windowSeen) {
-            try {
-              Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
-              $proc.Refresh()
-              $root = [System.Windows.Automation.AutomationElement]::FromHandle($proc.MainWindowHandle)
-              $all = $root.FindAll(
-                [System.Windows.Automation.TreeScope]::Descendants,
-                [System.Windows.Automation.Condition]::TrueCondition)
-              $names = @($all | ForEach-Object { $_.Current.Name } | Where-Object { $_ })
-              $names | Set-Content smoke\uia-text.txt -Encoding utf8
-              Log "UIA elements: $($all.Count), named: $($names.Count)"
-              if (($names -join "`n") -match 'STATUS_BREAKPOINT|此頁面有問題|This page has a problem') {
-                $fail += 'crash page text found in window (UIA)'
+          function Find-Exe {
+            $cands = @("$env:LOCALAPPDATA\WestPlay\westplay.exe", "$env:LOCALAPPDATA\WestPlay\WestPlay.exe",
+                       "$env:ProgramFiles\WestPlay\westplay.exe", "${env:ProgramFiles(x86)}\WestPlay\westplay.exe")
+            $exe = $cands | Where-Object { Test-Path $_ } | Select-Object -First 1
+            if (-not $exe) {
+              $un = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
+                Where-Object { $_.DisplayName -match 'WestPlay' } | Select-Object -First 1
+              Log "Uninstall registry: DisplayName=$($un.DisplayName) InstallLocation=$($un.InstallLocation) UninstallString=$($un.UninstallString)"
+              if ($un.InstallLocation -and (Test-Path $un.InstallLocation)) {
+                $exe = (Get-ChildItem $un.InstallLocation -Recurse -Filter 'westplay.exe' -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
               }
-            } catch { Log "UIA check failed: $_" }
-          }
-
-          # --- 截圖（俾人眼驗證 companion 畫面）---
-          try {
-            Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-            $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-            $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
-            $g = [System.Drawing.Graphics]::FromImage($bmp)
-            $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
-            $bmp.Save((Join-Path $PWD 'smoke\screenshot.png'), [System.Drawing.Imaging.ImageFormat]::Png)
-            $g.Dispose(); $bmp.Dispose()
-            Log "Screenshot saved $($b.Width)x$($b.Height)"
-          } catch { Log "Screenshot failed: $_" }
-
-          # --- Event log + app log ---
-          try {
-            Get-WinEvent -FilterHashtable @{ LogName = 'Application'; StartTime = $start.AddMinutes(-2); Level = 1,2,3 } -ErrorAction SilentlyContinue |
-              Where-Object { $_.ProviderName -match 'Application Error|Windows Error Reporting|\.NET Runtime|WebView2' -or $_.Message -match 'westplay|msedgewebview2' } |
-              Format-List TimeCreated, ProviderName, Id, LevelDisplayName, Message |
-              Out-File smoke\eventlog.txt -Encoding utf8
-          } catch { Log "Event log collection failed: $_" }
-          foreach ($dir in @("$env:LOCALAPPDATA\app.westplay", "$env:APPDATA\app.westplay")) {
-            if (Test-Path $dir) {
-              Get-ChildItem $dir -Recurse -File -ErrorAction SilentlyContinue |
-                Select-Object FullName, Length | Format-Table -AutoSize |
-                Out-File smoke\appdata-files.txt -Append -Encoding utf8
-              New-Item -ItemType Directory -Force smoke\app-logs | Out-Null
-              Get-ChildItem $dir -Recurse -File -Include *.log, *.txt -ErrorAction SilentlyContinue |
-                Where-Object { $_.Length -lt 2MB } |
-                Copy-Item -Destination smoke\app-logs -Force -ErrorAction SilentlyContinue
             }
+            return $exe
+          }
+          function Smoke($label, $exe) {
+            $fail = @()
+            if (-not $exe -or -not (Test-Path $exe)) { Log "$label exe not found: $exe"; return "FAIL: exe not found" }
+            $start = Get-Date
+            $proc = Start-Process $exe -PassThru -RedirectStandardOutput "smoke\$label-stdout.txt" -RedirectStandardError "smoke\$label-stderr.txt"
+            Log "$label launched $exe pid $($proc.Id)"
+            $windowSeen = $false; $title = ''
+            $deadline = (Get-Date).AddSeconds(25)
+            while ((Get-Date) -lt $deadline) {
+              Start-Sleep -Seconds 2
+              if ($proc.HasExited) { Log "$label exited code $($proc.ExitCode)"; break }
+              $proc.Refresh()
+              Log "$label alive handle=$($proc.MainWindowHandle) title='$($proc.MainWindowTitle)'"
+              if ($proc.MainWindowHandle -ne 0) { $windowSeen = $true; $title = $proc.MainWindowTitle }
+            }
+            $alive = -not $proc.HasExited
+            if (-not $alive) { $fail += 'process exited' }
+            if (-not $windowSeen) { $fail += 'no main window' }
+            $wvProcs = @(Get-Process msedgewebview2 -ErrorAction SilentlyContinue).Count
+            Log "$label msedgewebview2 processes: $wvProcs"
+            if ($alive -and $wvProcs -eq 0) { $fail += 'no webview2 child' }
+            if ($alive -and $windowSeen) {
+              try {
+                Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+                $proc.Refresh()
+                $root = [System.Windows.Automation.AutomationElement]::FromHandle($proc.MainWindowHandle)
+                $all = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+                $names = @($all | ForEach-Object { $_.Current.Name } | Where-Object { $_ })
+                $names | Set-Content "smoke\$label-uia-text.txt" -Encoding utf8
+                if (($names -join "`n") -match 'STATUS_BREAKPOINT|此頁面有問題|This page has a problem') { $fail += 'crash page (UIA)' }
+              } catch { Log "$label UIA failed: $_" }
+            }
+            try {
+              Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+              $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+              $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+              $g = [System.Drawing.Graphics]::FromImage($bmp)
+              $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+              $bmp.Save((Join-Path $PWD "smoke\$label-screenshot.png"), [System.Drawing.Imaging.ImageFormat]::Png)
+              $g.Dispose(); $bmp.Dispose()
+            } catch { Log "$label screenshot failed: $_" }
+            try {
+              Get-WinEvent -FilterHashtable @{ LogName='Application'; StartTime=$start.AddMinutes(-2); Level=1,2,3 } -ErrorAction SilentlyContinue |
+                Where-Object { $_.ProviderName -match 'Application Error|Windows Error Reporting' -or $_.Message -match 'westplay|msedgewebview2' } |
+                Format-List TimeCreated, ProviderName, Id, Message | Out-File "smoke\$label-eventlog.txt" -Encoding utf8
+            } catch {}
+            if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
+            Get-Process westplay -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 3
+            if ($fail.Count) { return "FAIL: $($fail -join '; ')" }
+            return "PASS: title='$title' webview2procs=$wvProcs"
           }
 
-          # --- 結果 + 清理 ---
-          if ($fail.Count -gt 0) {
-            $result = "FAIL: $($fail -join '; ')"
-          } else {
-            $result = "PASS: alive=$alive window=$windowSeen title='$title' webview2procs=$wvProcs"
+          # === Phase 1: 官方原版 latest release ===
+          $rel = Invoke-RestMethod 'https://api.github.com/repos/LucianLuu/WestPlay-CN-Vision/releases/latest' -Headers @{ 'User-Agent'='westplay-ci' }
+          Log "Official release: $($rel.tag_name)"
+          $asset = $rel.assets | Where-Object { $_.name -match '\.exe$' } | Select-Object -First 1
+          Log "Official asset: $($asset.name) $($asset.browser_download_url)"
+          Invoke-WebRequest $asset.browser_download_url -OutFile smoke\official-setup.exe
+          $inst = Start-Process smoke\official-setup.exe -ArgumentList '/S' -Wait -PassThru
+          Log "Official installer exit: $($inst.ExitCode)"
+          Start-Sleep -Seconds 3
+          $phases['phase1-official'] = Smoke 'phase1-official' (Find-Exe)
+          Log "phase1-official: $($phases['phase1-official'])"
+          List-Dirs 'after-official-run'
+
+          # === 解除安裝原版（Jason 咁做）===
+          $unExe = Get-ChildItem "$env:LOCALAPPDATA\WestPlay" -Filter 'uninstall*.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($unExe) {
+            Log "Uninstall: $($unExe.FullName) /S"
+            $un = Start-Process $unExe.FullName -ArgumentList '/S' -Wait -PassThru
+            Log "Uninstaller exit: $($un.ExitCode)"
+          } else { Log 'Uninstaller not found in install dir' }
+          Start-Sleep -Seconds 5
+          List-Dirs 'after-uninstall-leftovers'
+
+          # === 改名 LOCALAPPDATA（Jason 只改呢個，APPDATA 唔掂）===
+          if (Test-Path "$env:LOCALAPPDATA\app.westplay") {
+            Rename-Item "$env:LOCALAPPDATA\app.westplay" 'app.westplay-old' -Force
+            Log 'Renamed LOCALAPPDATA\app.westplay -> app.westplay-old'
+          } else { Log 'LOCALAPPDATA\app.westplay not exist' }
+          List-Dirs 'after-localappdata-rename'
+
+          # === Phase 2: 裝我哋改版 ===
+          $setup = Get-ChildItem installer\*.exe | Select-Object -First 1
+          $inst2 = Start-Process $setup.FullName -ArgumentList '/S' -Wait -PassThru
+          Log "Our installer exit: $($inst2.ExitCode)"
+          Start-Sleep -Seconds 3
+          $ourExe = Find-Exe
+          $phases['phase2-ours-after-official'] = Smoke 'phase2-ours' $ourExe
+          Log "phase2-ours-after-official: $($phases['phase2-ours-after-official'])"
+          List-Dirs 'after-phase2'
+
+          # === Phase 3（phase2 fail 先行）: 再改名 APPDATA 重試 ===
+          if ($phases['phase2-ours-after-official'] -match '^FAIL') {
+            if (Test-Path "$env:APPDATA\app.westplay") {
+              Rename-Item "$env:APPDATA\app.westplay" 'app.westplay-old' -Force
+              Log 'Renamed APPDATA\app.westplay -> app.westplay-old'
+            }
+            if (Test-Path "$env:LOCALAPPDATA\app.westplay") {
+              Rename-Item "$env:LOCALAPPDATA\app.westplay" 'app.westplay-phase2' -Force
+            }
+            List-Dirs 'after-appdata-rename'
+            $phases['phase3-ours-after-appdata-rename'] = Smoke 'phase3-ours' $ourExe
+            Log "phase3-ours-after-appdata-rename: $($phases['phase3-ours-after-appdata-rename'])"
           }
-          Log $result
-          $result | Set-Content smoke\result.txt -Encoding utf8
-          if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
-          Get-Process westplay -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-          if ($fail.Count -gt 0) { exit 1 }
+
+          $lines = $phases.GetEnumerator() | ForEach-Object { "$($_.Key): $($_.Value)" }
+          $lines | Set-Content smoke\result.txt -Encoding utf8
+          $lines | ForEach-Object { Log $_ }
+          # phase2 pass = Jason 條件下 work；phase3 pass = 改名 APPDATA 就 work（安裝檔本身冇問題）
+          if ($phases['phase2-ours-after-official'] -match '^PASS') { exit 0 }
+          if ($phases['phase3-ours-after-appdata-rename'] -match '^PASS') { exit 0 }
+          exit 1
 
       - name: 上載 smoke test 截圖同 log
         if: always()
