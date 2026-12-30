@@ -441,11 +441,13 @@ jobs:
         shell: pwsh
         run: cargo clean -p westplay-app
 
-      - name: 打包 NSIS 安裝檔（關閉自動更新簽名）
+      - name: 打包 NSIS 安裝檔（side-by-side 新 identifier，關閉自動更新簽名）
         shell: pwsh
         run: |
           $override = @'
           {
+            "productName": "WestPlay IG Threads",
+            "identifier": "app.westplay.igthreads",
             "app": {
               "windows": [
                 {
@@ -496,7 +498,7 @@ jobs:
       # 等 ~25 秒驗證 process 仲喺度 + 有主視窗 + 唔係 crash page，
       # 截圖同 log 上載做 artifact；fail 嘅話成個 job fail，
       # 安裝檔唔會上載（下面 upload 步驟預設只喺成功時行）。
-      - name: Smoke test（重現 Jason：原版→解除安裝→改名 LOCALAPPDATA→裝改版）
+      - name: Smoke test（原版→解除安裝→改名 LOCALAPPDATA→side-by-side 裝改版新資料夾）
         id: smoke
         shell: pwsh
         timeout-minutes: 15
@@ -528,7 +530,7 @@ jobs:
           }
 
           function List-Dirs($label) {
-            foreach ($dir in @("$env:LOCALAPPDATA\app.westplay", "$env:APPDATA\app.westplay", "$env:LOCALAPPDATA\WestPlay")) {
+            foreach ($dir in @("$env:LOCALAPPDATA\app.westplay", "$env:APPDATA\app.westplay", "$env:LOCALAPPDATA\WestPlay", "$env:LOCALAPPDATA\app.westplay.igthreads", "$env:APPDATA\app.westplay.igthreads", "$env:LOCALAPPDATA\WestPlay IG Threads")) {
               Add-Content smoke\dirs.txt "`n=== $label : $dir ==="
               if (Test-Path $dir) {
                 Get-ChildItem $dir -Recurse -File -ErrorAction SilentlyContinue |
@@ -537,16 +539,18 @@ jobs:
               } else { Add-Content smoke\dirs.txt '(not exist)' }
             }
           }
-          function Find-Exe {
-            $cands = @("$env:LOCALAPPDATA\WestPlay\westplay.exe", "$env:LOCALAPPDATA\WestPlay\WestPlay.exe",
-                       "$env:ProgramFiles\WestPlay\westplay.exe", "${env:ProgramFiles(x86)}\WestPlay\westplay.exe")
+          function Find-Exe($product = 'WestPlay') {
+            $cands = @("$env:LOCALAPPDATA\$product\westplay.exe", "$env:LOCALAPPDATA\$product\$product.exe",
+                       "$env:ProgramFiles\$product\westplay.exe", "$env:ProgramFiles\$product\$product.exe",
+                       "${env:ProgramFiles(x86)}\$product\westplay.exe", "${env:ProgramFiles(x86)}\$product\$product.exe")
             $exe = $cands | Where-Object { Test-Path $_ } | Select-Object -First 1
             if (-not $exe) {
-              $un = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
-                Where-Object { $_.DisplayName -match 'WestPlay' } | Select-Object -First 1
-              Log "Uninstall registry: DisplayName=$($un.DisplayName) InstallLocation=$($un.InstallLocation) UninstallString=$($un.UninstallString)"
+              $un = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\Software\Microsoft\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
+                Where-Object { $_.DisplayName -eq $product } | Select-Object -First 1
+              Log "Uninstall registry ($product): DisplayName=$($un.DisplayName) InstallLocation=$($un.InstallLocation) UninstallString=$($un.UninstallString)"
               if ($un.InstallLocation -and (Test-Path $un.InstallLocation)) {
-                $exe = (Get-ChildItem $un.InstallLocation -Recurse -Filter 'westplay.exe' -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
+                $exe = (Get-ChildItem $un.InstallLocation -Recurse -Filter '*.exe' -ErrorAction SilentlyContinue |
+                  Where-Object { $_.Name -notmatch 'uninstall|westplay-maps|westplay-probe' } | Select-Object -First 1).FullName
               }
             }
             return $exe
@@ -598,7 +602,7 @@ jobs:
                 Format-List TimeCreated, ProviderName, Id, Message | Out-File "smoke\$label-eventlog.txt" -Encoding utf8
             } catch {}
             if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
-            Get-Process westplay -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            Get-Process westplay,'WestPlay IG Threads' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
             Start-Sleep -Seconds 3
             if ($fail.Count) { return "FAIL: $($fail -join '; ')" }
             return "PASS: title='$title' webview2procs=$wvProcs"
@@ -634,24 +638,27 @@ jobs:
           } else { Log 'LOCALAPPDATA\app.westplay not exist' }
           List-Dirs 'after-localappdata-rename'
 
-          # === Phase 2: 裝我哋改版 ===
+          # === Phase 2: side-by-side 裝我哋改版（新 identifier，舊數據完全唔掂）===
+          foreach ($d in @("$env:LOCALAPPDATA\app.westplay.igthreads", "$env:APPDATA\app.westplay.igthreads", "$env:LOCALAPPDATA\WestPlay IG Threads")) {
+            Log "Pre-phase2 fresh check $d exists=$(Test-Path $d)"
+          }
           $setup = Get-ChildItem installer\*.exe | Select-Object -First 1
           $inst2 = Start-Process $setup.FullName -ArgumentList '/S' -Wait -PassThru
           Log "Our installer exit: $($inst2.ExitCode)"
           Start-Sleep -Seconds 3
-          $ourExe = Find-Exe
+          $ourExe = Find-Exe 'WestPlay IG Threads'
           $phases['phase2-ours-after-official'] = Smoke 'phase2-ours' $ourExe
           Log "phase2-ours-after-official: $($phases['phase2-ours-after-official'])"
           List-Dirs 'after-phase2'
 
-          # === Phase 3（phase2 fail 先行）: 再改名 APPDATA 重試 ===
+          # === Phase 3（phase2 fail 先行）: 改名新 APPDATA/LOCALAPPDATA 重試 ===
           if ($phases['phase2-ours-after-official'] -match '^FAIL') {
-            if (Test-Path "$env:APPDATA\app.westplay") {
-              Rename-Item "$env:APPDATA\app.westplay" 'app.westplay-old' -Force
-              Log 'Renamed APPDATA\app.westplay -> app.westplay-old'
+            if (Test-Path "$env:APPDATA\app.westplay.igthreads") {
+              Rename-Item "$env:APPDATA\app.westplay.igthreads" 'app.westplay.igthreads-old' -Force
+              Log 'Renamed APPDATA\app.westplay.igthreads -> app.westplay.igthreads-old'
             }
-            if (Test-Path "$env:LOCALAPPDATA\app.westplay") {
-              Rename-Item "$env:LOCALAPPDATA\app.westplay" 'app.westplay-phase2' -Force
+            if (Test-Path "$env:LOCALAPPDATA\app.westplay.igthreads") {
+              Rename-Item "$env:LOCALAPPDATA\app.westplay.igthreads" 'app.westplay.igthreads-phase2' -Force
             }
             List-Dirs 'after-appdata-rename'
             $phases['phase3-ours-after-appdata-rename'] = Smoke 'phase3-ours' $ourExe
@@ -661,7 +668,7 @@ jobs:
           $lines = $phases.GetEnumerator() | ForEach-Object { "$($_.Key): $($_.Value)" }
           $lines | Set-Content smoke\result.txt -Encoding utf8
           $lines | ForEach-Object { Log $_ }
-          # phase2 pass = Jason 條件下 work；phase3 pass = 改名 APPDATA 就 work（安裝檔本身冇問題）
+          # phase2 pass = side-by-side 全新資料夾 work；phase3 pass = 連新資料夾都要清先 work
           if ($phases['phase2-ours-after-official'] -match '^PASS') { exit 0 }
           if ($phases['phase3-ours-after-appdata-rename'] -match '^PASS') { exit 0 }
           exit 1
