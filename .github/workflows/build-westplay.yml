@@ -1026,6 +1026,8 @@ jobs:
             Log "Pre-phase2 fresh check $d exists=$(Test-Path $d)"
           }
           $setup = Get-ChildItem installer\*.exe | Select-Object -First 1
+          $phase2Start = Get-Date
+          Log "phase2 start (settings-smoke freshness marker): $($phase2Start.ToString('o'))"
           $inst2 = Start-Process $setup.FullName -ArgumentList '/S' -Wait -PassThru
           Log "Our installer exit: $($inst2.ExitCode)"
           Start-Sleep -Seconds 3
@@ -1034,11 +1036,14 @@ jobs:
           Log "phase2-ours-after-official: $($phases['phase2-ours-after-official'])"
           # Settings smoke：記錄改版首次啟動寫入嘅關鍵設定（tablet 優先/幀率/GPU/控制鍵），
           # 呢啲正係 Jason 部機出事嗰幾樣。Run #12 證實設定係 flat keys
-          # （{"tabletFirst":false,"frameRate":60,"wizardDone":true,...}）寫喺
-          # LOCALAPPDATA\app.westplay\settings.json，唔係 APPDATA\app.westplay.igthreads
-          # 亦唔係 nested screen/graphics。搜齊候選路徑、log 邊個搵到同時間戳，
-          # flat/nested 都 parse；搵唔到任何一個或者全部 parse 唔到先 fail，
-          # 唔 assert 具體值（false/60 係預設，正常）。
+          # （{"tabletFirst":false,"frameRate":60,"wizardDone":true,...}），但 run #13
+          # 四個 AppData 候選路徑（Local/Roaming x igthreads/westplay）全部搵唔到，
+          # 而 Jason 部機啲 log 喺 Documents\WestPlay\logs\，所以設定可能喺
+          # Documents\WestPlay\、安裝資料夾 Local\WestPlay IG Threads\ 或其他位置。
+          # 廣泛遞迴搜 LOCALAPPDATA / APPDATA / Documents 入面路徑含 westplay 嘅
+          # 資料夾（限深度、排除 WebView2/EBWebView cache），log 每個候選嘅
+          # size+LastWriteTime，優先 phase2 期間最新寫入嗰個；flat/nested 都 parse；
+          # 廣泛搜尋都搵唔到可 parse 嘅先 fail，唔 assert 具體值（false/60 係預設）。
           function Find-SettingKey($obj, $name) {
             if ($null -eq $obj) { return $null }
             if ($obj -is [System.Management.Automation.PSCustomObject]) {
@@ -1052,25 +1057,41 @@ jobs:
             }
             return $null
           }
-          $settingsCands = @("$env:LOCALAPPDATA\app.westplay.igthreads\settings.json",
-                             "$env:LOCALAPPDATA\app.westplay\settings.json",
-                             "$env:APPDATA\app.westplay.igthreads\settings.json",
-                             "$env:APPDATA\app.westplay\settings.json")
+          # 廣泛搜尋：三個 root 入面先搵路徑含 westplay（唔分大小寫）嘅資料夾
+          # （root 以下兩層，涵蓋 app.westplay*、WestPlay、WestPlay IG Threads、
+          # Documents\WestPlay、Programs\WestPlay 等），再喺嗰啲資料夾入面
+          # 遞迴搵 settings.json（限深度 6）。排除 WebView2/EBWebView cache，
+          # 嗰啲入面嘅 settings.json 唔係 WestPlay 設定。
+          $settingsRoots = @($env:LOCALAPPDATA, $env:APPDATA, "$env:USERPROFILE\Documents") |
+            Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique
+          $westplayDirs = @()
+          foreach ($root in $settingsRoots) {
+            Log "settings-smoke searching under: $root"
+            $westplayDirs += @(Get-ChildItem -LiteralPath $root -Directory -Recurse -Depth 2 -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -match 'westplay' -and $_.FullName -notmatch 'EBWebView|WebView2' })
+          }
+          # 去重兼只留最上層嗰啲（子資料夾會俾上層遞迴涵蓋，唔使重複搜）
+          $westplayDirs = @($westplayDirs | Sort-Object FullName -Unique | Where-Object {
+            $d = $_.FullName
+            -not ($westplayDirs | Where-Object { $_.FullName -ne $d -and $d.StartsWith($_.FullName + '\', [System.StringComparison]::OrdinalIgnoreCase) })
+          })
+          foreach ($d in $westplayDirs) { Log "settings-smoke westplay dir: $($d.FullName)" }
+          if ($westplayDirs.Count -eq 0) { Log 'settings-smoke: no westplay dirs found under any root' }
           $settingsFound = @()
-          foreach ($cand in $settingsCands) {
-            if (Test-Path $cand) {
-              $fi = Get-Item $cand
-              Log "settings-smoke found: $cand size=$($fi.Length) lastWrite=$($fi.LastWriteTime.ToString('o'))"
-              $settingsFound += $fi
-            } else {
-              Log "settings-smoke not found: $cand"
-            }
+          foreach ($d in $westplayDirs) {
+            $settingsFound += @(Get-ChildItem -LiteralPath $d.FullName -Filter 'settings.json' -File -Recurse -Depth 6 -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -match 'westplay' -and $_.FullName -notmatch 'EBWebView|WebView2' })
+          }
+          $settingsFound = @($settingsFound | Sort-Object FullName -Unique)
+          foreach ($fi in $settingsFound) {
+            Log "settings-smoke candidate: $($fi.FullName) size=$($fi.Length) lastWrite=$($fi.LastWriteTime.ToString('o')) duringPhase2=$($fi.LastWriteTime -ge $phase2Start)"
           }
           if ($settingsFound.Count -eq 0) {
-            $phases['settings-smoke'] = 'FAIL: settings.json not found in any candidate path'
+            $phases['settings-smoke'] = 'FAIL: settings.json not found in broad westplay search (LOCALAPPDATA/APPDATA/Documents)'
           } else {
-            # igthreads 路徑優先，其次最新寫入嗰個（分得開 phase1 原版殘留）
-            $ordered = @($settingsFound | Sort-Object @{ Expression = { if ($_.FullName -match 'igthreads') { 0 } else { 1 } } }, @{ Expression = { $_.LastWriteTime }; Descending = $true })
+            # phase2 期間寫入嘅最新嗰個優先（改版首次啟動寫嘅，分得開 phase1 原版殘留），
+            # 其次 igthreads 路徑，再其次最新寫入
+            $ordered = @($settingsFound | Sort-Object @{ Expression = { if ($_.LastWriteTime -ge $phase2Start) { 0 } else { 1 } } }, @{ Expression = { $_.LastWriteTime }; Descending = $true }, @{ Expression = { if ($_.FullName -match 'igthreads') { 0 } else { 1 } } })
             $parsed = $null; $usedPath = $null
             foreach ($fi in $ordered) {
               try {
@@ -1080,7 +1101,7 @@ jobs:
               } catch { Log "settings-smoke parse failed for $($fi.FullName): $_" }
             }
             if ($null -eq $parsed) {
-              $phases['settings-smoke'] = 'FAIL: settings.json unparsable in all candidate paths'
+              $phases['settings-smoke'] = 'FAIL: settings.json unparsable in all broad-search candidates'
             } else {
               Copy-Item $usedPath smoke\settings.json -Force
               $rec = @("settingsPath = $usedPath")
