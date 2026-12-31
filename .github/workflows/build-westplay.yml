@@ -709,12 +709,22 @@ jobs:
           npm install --ignore-scripts
           npm --prefix ui install
 
-      - name: Build 同測試介面 (UI)
+      # 官方流水線係 build:release（WESTPLAY_RELEASE=1 + ui/scripts/patch-companion.mjs
+      # 將 vendor-300 companion 面板蓋入 dist 並打 panel patches），之後再跑
+      # onboarding 修補。之前用 plain `npm run build`，companion 面板/設定寫入
+      # 同官方唔同，係閃爍/Alt 控制唔到嘅頭號嫌疑，唔好改返。
+      - name: Build 同測試介面 (UI，官方 release 流水線)
         shell: pwsh
-        working-directory: ui
         run: |
-          npm run build
-          npm test
+          npm --prefix ui run build:release
+          if ($LASTEXITCODE -ne 0) { throw "build:release failed ($LASTEXITCODE)" }
+          pwsh -File tools/scripts/patch-companion-onboarding.ps1 -Path ui/dist/assets/companion-BB_QWF30.js
+          if ($LASTEXITCODE -ne 0) { throw "patch-companion-onboarding failed ($LASTEXITCODE)" }
+          if (-not (Test-Path ui/dist/assets/companion-BB_QWF30.js)) { throw 'ui/dist/assets/companion-BB_QWF30.js missing after build:release' }
+          $index = Get-Content ui/dist/index.html -Raw
+          if ($index -notmatch 'companion-BB_QWF30\.js') { throw 'ui/dist/index.html does not reference companion-BB_QWF30.js' }
+          Write-Host 'companion panel assertion OK: companion-BB_QWF30.js present and referenced by index.html'
+          npm --prefix ui test
 
       - name: Build Rust 程式
         shell: pwsh
@@ -738,51 +748,24 @@ jobs:
         shell: pwsh
         run: cargo clean -p westplay-app
 
-      # Override 只改 productName/identifier/bundle，唔掂 app.windows：
-      # v3.1.2 tauri.conf 嘅 additionalBrowserArgs（Edge 158 crash fix）要原封不動保留，
-      # 一寫 windows array 就會成個取代（JSON Merge Patch，array 唔 merge）。
-      # ../netease-layer/ 已由 patch 直接喺 app/tauri.conf.json 刪走：
-      # cargo build 階段 tauri build script 已驗證 base config 嘅 resources，
-      # override 嘅 null 刪 key 去到打包先生效，太遲（run #10 就係咁爆）。
-      # repo 冇呢個 folder（要 tools/scripts/build-netease-layer.ps1 先整到），
-      # 網易/酷狗/酷我 app 亦已移除，唔需要個 layer，NSIS template/hooks 亦冇引用佢。
+      # Override 以 repo 官方 tools/scripts/bundle-cn302.json 為底（resources +
+      # build.beforeBuildCommand=null，確保上面 build:release + onboarding 修補
+      # 唔會俾 tauri build 嘅 beforeBuildCommand 重新 build 蓋走），只改
+      # productName/identifier/createUpdaterArtifacts，同刪走 netease-layer
+      # （網易 app 已移除、repo 冇嗰個 folder）。唔再自己估 resources 擺法、
+      # installMode 同 installerHooks——官方 base config 冇嗰啲就唔加。
       - name: 打包 NSIS 安裝檔（side-by-side 新 identifier，關閉自動更新簽名）
         shell: pwsh
         run: |
-          $override = @'
-          {
-            "productName": "WestPlay IG Threads",
-            "identifier": "app.westplay.igthreads",
-            "bundle": {
-              "createUpdaterArtifacts": false,
-              "resources": {
-                "../ui/dist/": "ui/",
-                "../assets/westplay.scs": "westplay.scs",
-                "dist-plugin/westplay.dll": "westplay.dll",
-                "dist-plugin/westplay-maps.exe": "westplay-maps.exe",
-                "dist-plugin/westplay-probe.exe": "westplay-probe.exe",
-                "../LICENSE": "LICENSE.txt",
-                "../THIRD_PARTY_NOTICES.md": "THIRD_PARTY_NOTICES.md",
-                "../THIRD_PARTY_LICENSES.md": "THIRD_PARTY_LICENSES.md",
-                "../crates/host/src/radio_hls.LICENSE": "licenses/hls.js.LICENSE"
-              },
-              "windows": {
-                "nsis": {
-                  "installMode": "currentUser",
-                  "installerHooks": "installer/hooks.nsh",
-                  "template": "nsis/installer.nsi",
-                  "installerIcon": "icons/icon.ico",
-                  "uninstallerIcon": "icons/icon.ico",
-                  "headerImage": "icons/installer-header.bmp",
-                  "sidebarImage": "icons/installer-sidebar.bmp",
-                  "languages": ["SimpChinese", "English"]
-                }
-              }
-            }
-          }
-          '@
-          Set-Content -Path ci-tauri-override.json -Value $override -Encoding utf8
+          $cfg = Get-Content tools/scripts/bundle-cn302.json -Raw | ConvertFrom-Json
+          $cfg | Add-Member -NotePropertyName productName -NotePropertyValue 'WestPlay IG Threads'
+          $cfg | Add-Member -NotePropertyName identifier -NotePropertyValue 'app.westplay.igthreads'
+          $cfg.bundle | Add-Member -NotePropertyName createUpdaterArtifacts -NotePropertyValue $false
+          $cfg.bundle.resources.PSObject.Properties.Remove('../netease-layer/')
+          $cfg | ConvertTo-Json -Depth 10 | Set-Content -Path ci-tauri-override.json -Encoding utf8
+          Get-Content ci-tauri-override.json
           node node_modules\@tauri-apps\cli\tauri.js build --bundles nsis --config ci-tauri-override.json
+          if ($LASTEXITCODE -ne 0) { throw "tauri build failed ($LASTEXITCODE)" }
 
       - name: 收集安裝檔
         shell: pwsh
@@ -790,6 +773,62 @@ jobs:
           New-Item -ItemType Directory -Force installer | Out-Null
           Copy-Item "$env:CARGO_TARGET_DIR\release\bundle\nsis\*.exe" installer\ -Force
           Get-ChildItem installer
+
+
+      # 安裝檔內容對比：官方 v3.1.2 vs 我哋改版，逐個檔案路徑 diff。
+      # Allowlist 只有：官方獨有嘅 netease-layer/**（已移除網易）、
+      # product-name 相關檔名（WestPlay -> WestPlay IG Threads）、
+      # ui/assets 入面 vite hash 後綴（cabin IG/Threads patch 必然改 hash）。
+      # 其他任何差異都 fail，唔俾未驗證嘅安裝檔去到 Jason 手。
+      - name: 安裝檔內容對比（官方 v3.1.2 vs 改版）
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force verify | Out-Null
+          $rel = Invoke-RestMethod 'https://api.github.com/repos/LucianLuu/WestPlay-CN-Vision/releases/tags/v3.1.2' -Headers @{ 'User-Agent'='westplay-ci' }
+          $asset = $rel.assets | Where-Object { $_.name -eq 'WestPlay_3.1.2_x64-setup.exe' } | Select-Object -First 1
+          if (-not $asset) { throw 'official v3.1.2 installer asset not found' }
+          Invoke-WebRequest $asset.browser_download_url -OutFile verify\official-setup.exe
+          $ours = Get-ChildItem installer\*.exe | Select-Object -First 1
+          $sevenZip = (Get-Command 7z -ErrorAction SilentlyContinue).Source
+          if (-not $sevenZip) { $sevenZip = 'C:\Program Files\7-Zip\7z.exe' }
+          if (-not (Test-Path $sevenZip)) { throw "7z not found ($sevenZip)" }
+          function List-Installer($exe, $out) {
+            & $sevenZip l -slt $exe | Set-Content $out -Encoding utf8
+            $paths = @(); $cur = $null
+            foreach ($line in Get-Content $out) {
+              if ($line -match '^Path = (.+)$') { $cur = $Matches[1] }
+              elseif ($line -match '^Folder = -$' -and $cur) { $paths += $cur; $cur = $null }
+              elseif ($line -match '^Folder = \+$') { $cur = $null }
+            }
+            # NSIS 內部檔（$PLUGINSDIR 等）唔係安裝內容，剔走
+            return @($paths | Where-Object { $_ -notmatch '^\$' -and $_ -ne $exe } | ForEach-Object { $_ -replace '\\','/' })
+          }
+          function Normalize($path) {
+            $n = $path -replace 'WestPlay IG Threads', 'WestPlay'
+            if ($n -match '^ui/assets/') { $n = $n -replace '-[A-Za-z0-9_-]{8}(\.[a-z]+)$', '-HASH$1' }
+            return $n
+          }
+          $official = List-Installer 'verify\official-setup.exe' 'verify\official-listing.txt'
+          $modified = List-Installer $ours.FullName 'verify\modified-listing.txt'
+          $official | Sort-Object | Set-Content verify\official-paths.txt -Encoding utf8
+          $modified | Sort-Object | Set-Content verify\modified-paths.txt -Encoding utf8
+          $offNorm = @($official | ForEach-Object { Normalize $_ } | Sort-Object -Unique)
+          $modNorm = @($modified | ForEach-Object { Normalize $_ } | Sort-Object -Unique)
+          $onlyOfficial = @($offNorm | Where-Object { $modNorm -notcontains $_ })
+          $onlyModified = @($modNorm | Where-Object { $offNorm -notcontains $_ })
+          $badOfficial = @($onlyOfficial | Where-Object { $_ -notmatch '^netease-layer/' })
+          $lines = @("official files: $($official.Count)", "modified files: $($modified.Count)",
+                     "only in official (allowlisted netease-layer): $(@($onlyOfficial | Where-Object { $_ -match '^netease-layer/' }).Count)",
+                     "only in official (NOT allowlisted): $($badOfficial.Count)",
+                     "only in modified (NOT allowlisted): $($onlyModified.Count)")
+          $lines += $badOfficial | ForEach-Object { "  OFFICIAL-ONLY $_" }
+          $lines += $onlyModified | ForEach-Object { "  MODIFIED-ONLY $_" }
+          $lines | Set-Content verify\contents-diff.txt -Encoding utf8
+          $lines | ForEach-Object { Write-Host $_ }
+          if ($badOfficial.Count -or $onlyModified.Count) { throw 'installer contents differ beyond allowlist (see verify/contents-diff.txt)' }
+          Write-Host 'installer contents diff OK (allowlist only)'
+
 
       # Jason 要求：自己試咗用到先俾佢。喺 runner 上靜默安裝、開 app、
       # 等 ~25 秒驗證 process 仲喺度 + 有主視窗 + 唔係 crash page，
@@ -889,6 +928,7 @@ jobs:
             # 檢查結果之後㩒 Continue 先爆，淨係開 25 秒永遠行唔到嗰步。
             # 逐下㩒 Get Started/Continue（英文+中文）行到幾遠得幾遠；runner 冇 ETS2，
             # 可能停喺搵遊戲嗰步，咁只 log 唔算 fail；㩒到 process 死或者出 crash page 先算 fail。
+            $wizardClicks = 0
             if ($alive -and $windowSeen) {
               try {
                 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
@@ -912,6 +952,7 @@ jobs:
                   Log "$label wizard: clicking '$($target.Current.Name)' (step $click)"
                   $invoke = $target.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
                   $invoke.Invoke()
+                  $wizardClicks++
                   Start-Sleep -Seconds 4
                   if ($proc.HasExited) { $fail += "process exited after wizard click $click"; break }
                   $proc.Refresh()
@@ -925,6 +966,8 @@ jobs:
                   Log "$label wizard: still alive after step $click, title='$($proc.MainWindowTitle)'"
                 }
               } catch { Log "$label wizard click-through error: $_" }
+              Log "$label wizard clicks actually performed: $wizardClicks"
+              if ($wizardClicks -eq 0) { $fail += 'wizard Continue never clicked' }
               $alive = -not $proc.HasExited
             }
             try {
@@ -989,6 +1032,24 @@ jobs:
           $ourExe = Find-Exe 'WestPlay IG Threads'
           $phases['phase2-ours-after-official'] = Smoke 'phase2-ours' $ourExe
           Log "phase2-ours-after-official: $($phases['phase2-ours-after-official'])"
+          # Settings smoke：記錄改版首次啟動寫入嘅關鍵設定（tablet 優先/幀率/GPU/控制鍵），
+          # 呢啲正係 Jason 部機出事嗰幾樣；讀唔到就 fail，唔好估。
+          $settingsPath = "$env:APPDATA\app.westplay.igthreads\settings.json"
+          if (Test-Path $settingsPath) {
+            Copy-Item $settingsPath smoke\settings.json -Force
+            try {
+              $st = Get-Content $settingsPath -Raw | ConvertFrom-Json
+              $rec = @("screen.tabletFirst = $($st.screen.tabletFirst)",
+                       "graphics.frameRate = $($st.graphics.frameRate)",
+                       "graphics.gpu = $($st.graphics.gpu)",
+                       "keybinds = $($st.keybinds | ConvertTo-Json -Compress -Depth 6)")
+              $rec | Set-Content smoke\settings-smoke.txt -Encoding utf8
+              $rec | ForEach-Object { Log "settings-smoke $_" }
+            } catch { Log "settings-smoke parse failed: $_"; $phases['settings-smoke'] = 'FAIL: settings.json unparsable' }
+          } else {
+            Log "settings-smoke: $settingsPath not found"
+            $phases['settings-smoke'] = 'FAIL: settings.json not found'
+          }
           List-Dirs 'after-phase2'
 
           # === Phase 3（phase2 fail 先行）: 改名新 APPDATA/LOCALAPPDATA 重試 ===
@@ -1009,6 +1070,7 @@ jobs:
           $lines | Set-Content smoke\result.txt -Encoding utf8
           $lines | ForEach-Object { Log $_ }
           # phase2 pass = side-by-side 全新資料夾 work；phase3 pass = 連新資料夾都要清先 work
+          if ($phases['settings-smoke'] -match '^FAIL') { exit 1 }
           if ($phases['phase2-ours-after-official'] -match '^PASS') { exit 0 }
           if ($phases['phase3-ours-after-appdata-rename'] -match '^PASS') { exit 0 }
           exit 1
@@ -1019,6 +1081,14 @@ jobs:
         with:
           name: WestPlay-smoke-test
           path: smoke/
+          if-no-files-found: warn
+
+      - name: 上載安裝檔內容對比
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: WestPlay-contents-diff
+          path: verify/
           if-no-files-found: warn
 
       - name: 上載安裝檔俾你下載
